@@ -14,7 +14,16 @@
 import { registerSubscriber, getState, getSectionGroups } from '../store/AppStore.js'
 import { execute } from '../command/CommandBus.js'
 
-export function createCueList(containerEl) {
+export function createCueList(containerEl, options = {}) {
+  const onActivatePage = typeof options.onActivatePage === 'function'
+    ? options.onActivatePage
+    : null
+  const onRequestDeletePage = typeof options.onRequestDeletePage === 'function'
+    ? options.onRequestDeletePage
+    : null
+  const onRequestMutation = typeof options.onRequestMutation === 'function'
+    ? options.onRequestMutation
+    : intent => intent()
   let lastFingerprint = ''
 
   // 드래그 재정렬(2026-07-06). dataTransfer.getData()는 일부 브라우저에서
@@ -139,7 +148,10 @@ export function createCueList(containerEl) {
           const sourceId = draggedPageId
           draggedPageId = null
           if (!sourceId) return
-          execute({ type: 'MOVE_PAGE_TO_SECTION', payload: { pageId: sourceId, sectionId: null } })
+          onRequestMutation(() => execute({
+            type: 'MOVE_PAGE_TO_SECTION',
+            payload: { pageId: sourceId, sectionId: null },
+          }))
         })
 
         const unsectioned = document.createElement('div')
@@ -237,7 +249,10 @@ export function createCueList(containerEl) {
       const sourceId = draggedPageId
       draggedPageId = null
       if (!sourceId) return
-      execute({ type: 'MOVE_PAGE_TO_SECTION', payload: { pageId: sourceId, sectionId: section.id } })
+      onRequestMutation(() => execute({
+        type: 'MOVE_PAGE_TO_SECTION',
+        payload: { pageId: sourceId, sectionId: section.id },
+      }))
     })
 
     const pagesEl = document.createElement('div')
@@ -347,7 +362,7 @@ export function createCueList(containerEl) {
       const toIndex = desiredOriginalPos > fromIndex ? desiredOriginalPos - 1 : desiredOriginalPos
       if (toIndex === fromIndex) return
 
-      execute({ type: 'MOVE_PAGE', payload: { fromIndex, toIndex } })
+      onRequestMutation(() => execute({ type: 'MOVE_PAGE', payload: { fromIndex, toIndex } }))
     })
 
     del.addEventListener('click', (e) => {
@@ -365,6 +380,11 @@ export function createCueList(containerEl) {
 
       // 2단계: 같은 버튼을 다시 눌렀다 — 실제 삭제 진행.
       resetPendingDelete()
+
+      if (onRequestDeletePage) {
+        onRequestDeletePage(page)
+        return
+      }
 
       const { presenterState } = getState()
       const wasSelected = presenterState.selectedPageId === page.id
@@ -391,6 +411,11 @@ export function createCueList(containerEl) {
       // 2단계 확인 상태가 무관한 조작 이후에도 남아있던 회귀(9-31,
       // pendingDeleteSongId 리셋 누락)와 같은 종류의 문제를 예방한다.
       if (pendingDeletePageId && pendingDeletePageId !== page.id) resetPendingDelete()
+
+      if (onActivatePage) {
+        onActivatePage(page)
+        return
+      }
 
       execute({ type: 'SELECT_PAGE', payload: { pageId: page.id } })
 

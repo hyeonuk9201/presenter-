@@ -351,9 +351,39 @@
 
     .editor-actions {
       display: flex;
+      align-items: center;
       gap: 6px;
       margin-left: auto;
     }
+
+    .editor-header .draft-status {
+      font-size: 11px;
+      color: var(--accent-blue);
+      letter-spacing: 0;
+      text-transform: none;
+      white-space: nowrap;
+    }
+    .editor-header .draft-live-warning {
+      font-size: 11px;
+      color: #ffb454;
+      letter-spacing: 0;
+      text-transform: none;
+      white-space: nowrap;
+    }
+    .draft-navigation-choice {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      border-top: 1px solid var(--border);
+      background: var(--bg-raised);
+      color: var(--text-secondary);
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+    .draft-navigation-choice[hidden] { display: none; }
+    .draft-navigation-choice .draft-choice-message { margin-right: auto; }
+    .draft-navigation-choice .btn { white-space: nowrap; }
 
     .btn {
       padding: 5px 12px;
@@ -826,6 +856,8 @@
           <button class="btn btn-ghost" id="import-data-btn">가져오기</button>
           <input type="file" id="import-file-input" accept="application/json,.json" style="display:none">
           <button class="btn btn-ghost" id="clear-btn">초기화</button>
+          <span id="draft-status" class="draft-status" aria-live="polite"></span>
+          <span id="draft-live-warning" class="draft-live-warning" aria-live="polite" hidden>저장하면 현재 송출도 변경됩니다</span>
           <button class="btn btn-ghost" id="save-btn" style="display:none">저장</button>
           <button class="btn btn-ghost" id="add-media-btn">미디어 추가</button>
           <input type="file" id="media-file-input" accept="image/*,video/*" style="display:none">
@@ -836,6 +868,12 @@
           </label>
           <button class="btn btn-primary" id="import-btn">가사 추가</button>
         </div>
+      </div>
+      <div id="draft-navigation-choice" class="draft-navigation-choice" aria-live="polite" hidden>
+        <span id="draft-choice-message" class="draft-choice-message">저장되지 않은 변경이 있습니다.</span>
+        <button class="btn btn-primary" id="draft-save-continue-btn">저장 후 진행</button>
+        <button class="btn btn-ghost" id="draft-discard-continue-btn">변경 폐기</button>
+        <button class="btn btn-ghost" id="draft-cancel-btn">취소</button>
       </div>
       <div id="editor-body">
         <textarea
@@ -1066,7 +1104,17 @@
   import { put as putMedia, list as listMedia, remove as removeMedia, get as getMedia } from './media/MediaStore.js'
   import { createCueList } from './ui/CueList.js'
   import { createPreviewPanel } from './ui/PreviewPanel.js'
+  import { createDraftMutationLock, createEditDraft, mergeDraftPage } from './ui/EditDraft.js'
   import { createBroadcastOutput } from './output/BroadcastOutput.js'
+
+  let editDraftController = null
+  let previewPanelController = null
+  let draftNavigationCoordinator = null
+  let draftSaveInFlight = false
+  let draftIssueMessage = ''
+  let draftBusyControls = []
+  let draftBusyContainers = []
+  let draftBusyDisabledSnapshot = null
 
   // ── 토스트 알림 (2026-07-06, "Section 추가" 성공 피드백 부재 대응) ──
   // alert()/confirm()/prompt() 같은 블로킹 대화상자는 쓰지 않는다 —
@@ -1125,10 +1173,24 @@
   // createPreviewPanel()/createCueList()가 각각 render(getState())로
   // 최신 state를 한 번 그려주므로 자연히 따라잡는다.
   async function initUI() {
+    draftNavigationCoordinator = createDraftNavigationCoordinator()
     await bootstrapMediaCache(getState().presentation.pages)
 
-    createCueList(document.getElementById('cue-list-el'))
-    createPreviewPanel(document.getElementById('preview-panel'))
+    createCueList(document.getElementById('cue-list-el'), {
+      onActivatePage: page => draftNavigationCoordinator.request(async () => {
+        await execute({ type: 'SELECT_PAGE', payload: { pageId: page.id } })
+        if (getState().presenterState.appMode === 'live') {
+          await execute({ type: 'GO_LIVE', payload: { pageId: page.id } })
+        }
+      }),
+      onRequestDeletePage: page => draftNavigationCoordinator.request(async () => {
+        await execute({ type: 'REMOVE_PAGE', payload: { pageId: page.id } })
+      }),
+      onRequestMutation: intent => draftNavigationCoordinator.request(intent),
+    })
+    previewPanelController = createPreviewPanel(document.getElementById('preview-panel'), {
+      getDraftPage: () => editDraftController?.getPage() ?? null,
+    })
     createBroadcastOutput()
 
     // ── 저장소 persist 요청 (D-030) ── 브라우저에 이 origin의 저장소를
@@ -1143,6 +1205,105 @@
         })
         .catch(err => console.warn('[Persist] persist() 호출 실패:', err))
     }
+  }
+
+  function runDraftProtected(intent) {
+    return draftNavigationCoordinator
+      ? draftNavigationCoordinator.request(intent)
+      : Promise.resolve().then(intent)
+  }
+
+  function isDraftMutationInFlight() {
+    return draftNavigationCoordinator?.isMutationInFlight() ?? false
+  }
+
+  function createDraftNavigationCoordinator() {
+    const choiceEl = document.getElementById('draft-navigation-choice')
+    const messageEl = document.getElementById('draft-choice-message')
+    const saveContinueBtn = document.getElementById('draft-save-continue-btn')
+    const discardContinueBtn = document.getElementById('draft-discard-continue-btn')
+    const cancelBtn = document.getElementById('draft-cancel-btn')
+    const choiceButtons = [saveContinueBtn, discardContinueBtn, cancelBtn]
+    let pendingIntent = null
+    let isResolving = false
+    const mutationLock = createDraftMutationLock({
+      getController: () => editDraftController,
+      onBusyChange: () => updateDraftUI(),
+    })
+
+    function setChoiceBusy(value) {
+      choiceButtons.forEach(button => { button.disabled = value })
+    }
+
+    function hideChoice() {
+      choiceEl.hidden = true
+      messageEl.textContent = '저장되지 않은 변경이 있습니다.'
+    }
+
+    async function continueWithPending() {
+      const intent = pendingIntent
+      pendingIntent = null
+      hideChoice()
+      if (intent) await mutationLock.run(intent)
+    }
+
+    saveContinueBtn.addEventListener('click', async () => {
+      if (!pendingIntent || isResolving) return
+      isResolving = true
+      setChoiceBusy(true)
+      try {
+        if (!await saveDraft()) {
+          messageEl.textContent = draftIssueMessage || 'Draft를 저장할 수 없어 진행을 멈췄습니다.'
+          return
+        }
+        await continueWithPending()
+      } catch (err) {
+        console.error('[Draft 저장 후 진행 실패]', err)
+        messageEl.textContent = draftIssueMessage || '저장에 실패해 진행을 멈췄습니다.'
+      } finally {
+        isResolving = false
+        setChoiceBusy(false)
+      }
+    })
+
+    discardContinueBtn.addEventListener('click', async () => {
+      if (!pendingIntent || isResolving) return
+      isResolving = true
+      setChoiceBusy(true)
+      try {
+        discardCurrentDraft()
+        await continueWithPending()
+      } finally {
+        isResolving = false
+        setChoiceBusy(false)
+      }
+    })
+
+    cancelBtn.addEventListener('click', () => {
+      if (!pendingIntent || isResolving) return
+      pendingIntent = null
+      hideChoice()
+    })
+
+    return Object.freeze({
+      async request(intent) {
+        if (pendingIntent || isResolving || draftSaveInFlight || mutationLock.isInFlight()) return false
+        if (editDraftController?.isDirty()) {
+          pendingIntent = intent
+          messageEl.textContent = '저장되지 않은 변경이 있습니다. 진행 방법을 선택하세요.'
+          choiceEl.hidden = false
+          return false
+        }
+
+        isResolving = true
+        try {
+          return await mutationLock.run(intent)
+        } finally {
+          isResolving = false
+        }
+      },
+      isMutationInFlight: mutationLock.isInFlight,
+    })
   }
 
   // ── Persistence 등록 (D-015, Mutation Subscriber) ──
@@ -1203,41 +1364,46 @@
     },
   })
 
-  undoBtn.addEventListener('click', () => {
-    undo(execute)
-    refreshHistoryButtons()
-  })
+  function requestUndo() {
+    runDraftProtected(async () => {
+      await undo(execute)
+      refreshHistoryButtons()
+    })
+  }
 
-  redoBtn.addEventListener('click', () => {
-    redo(execute)
-    refreshHistoryButtons()
-  })
+  function requestRedo() {
+    runDraftProtected(async () => {
+      await redo(execute)
+      refreshHistoryButtons()
+    })
+  }
+
+  undoBtn.addEventListener('click', requestUndo)
+
+  redoBtn.addEventListener('click', requestRedo)
 
   window.addEventListener('keydown', (e) => {
     const isUndoCombo = (e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z'
     const isRedoCombo = (e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'z'
+    const target = e.target
+    const isEditableTarget = target instanceof Element && (
+      target.matches('input, textarea') ||
+      target.isContentEditable ||
+      target.closest('[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]')
+    )
+
+    if ((isUndoCombo || isRedoCombo) && isEditableTarget) return
 
     if (isUndoCombo) {
       e.preventDefault()
-      undo(execute)
-      refreshHistoryButtons()
+      requestUndo()
     } else if (isRedoCombo) {
       e.preventDefault()
-      redo(execute)
-      refreshHistoryButtons()
+      requestRedo()
     }
   })
 
   refreshHistoryButtons() // 초기 상태 동기화
-
-  // ── UI 생성 ──────────────────────────────
-  //
-  // 이 지점 이전의 모든 이벤트 핸들러(가사 추가, 미디어 추가, Undo/Redo,
-  // 저장, 삭제 등)는 이미 전부 동기로 등록이 끝난 상태다 — initUI()의
-  // await(IndexedDB 조회)가 아무리 오래 걸려도 버튼 자체는 처음부터
-  // 정상적으로 눌린다. initUI()가 지연시키는 건 오직 "화면에 무언가
-  // 그려지는 시점"(CueList/PreviewPanel/BroadcastOutput 생성)뿐이다.
-  initUI()
 
   // ── 모드 전환 (TODO-001, Phase B: DOM → state 기반) ──
   // 클릭은 더 이상 app.className을 직접 바꾸지 않는다. execute()로
@@ -1248,7 +1414,14 @@
   const app = document.getElementById('app')
   document.querySelectorAll('.mode-btn').forEach(btn => {
     btn.addEventListener('click', () => {
-      execute({ type: 'SET_APP_MODE', payload: { mode: btn.dataset.mode } })
+      const currentMode = getState().presenterState.appMode
+      if (btn.dataset.mode === currentMode) return
+      const changeMode = () => execute({ type: 'SET_APP_MODE', payload: { mode: btn.dataset.mode } })
+      if (currentMode === 'edit' && btn.dataset.mode === 'live') {
+        runDraftProtected(changeMode)
+      } else {
+        changeMode()
+      }
     })
   })
 
@@ -1414,29 +1587,27 @@
     // 들어가는 동작 자체가 없었다 — 그게 원래 기대였을 테니 지금 추가한다.
     const selectedPage = getSelectedPage()
 
-    execute({ type: 'ADD_SECTION', payload: { section } })
-      .then(() => {
-        if (!selectedPage) return
-        return execute({
-          type: 'MOVE_PAGE_TO_SECTION',
-          payload: { pageId: selectedPage.id, sectionId: section.id },
-        })
-      })
-      .then(() => {
+    runDraftProtected(async () => {
+      try {
+        await execute({ type: 'ADD_SECTION', payload: { section } })
+        if (selectedPage) {
+          await execute({
+            type: 'MOVE_PAGE_TO_SECTION',
+            payload: { pageId: selectedPage.id, sectionId: section.id },
+          })
+        }
         if (selectedPage) {
           showToast(`"${finalTitle}" Section이 추가되고 선택한 Page가 배정되었습니다.`)
         } else {
           showToast(`"${finalTitle}" Section이 추가되었습니다. Page를 이 Section에 배정하면 CueList에 나타납니다.`)
         }
-      })
-      .catch(err => {
-        // execute()는 await 없이 fire-and-forget으로 호출되므로, 내부에서
-        // 에러가 나면 원래 아무 표시 없이 조용히 실패한다(Unhandled Promise
-        // Rejection으로만 콘솔에 남고 화면엔 안 보임) — 진단을 위해 명시적으로
-        // 콘솔에 찍는다(2026-07-06, 실사용 중 "버튼이 안 먹는다" 신고 대응).
+      } catch (err) {
+        // 비동기 Command 실패가 화면에서 조용히 사라지지 않도록 진단 정보를
+        // 남긴다(2026-07-06, 실사용 중 "버튼이 안 먹는다" 신고 대응).
         console.error('[Section 추가 실패]', err)
         showToast('Section 추가에 실패했습니다 — 콘솔을 확인해주세요.')
-      })
+      }
+    })
   })
 
   // ── 라이브러리 모달 (2026-07-05 뼈대, 2026-07-09 Songs 실기능 연결) ──
@@ -1612,14 +1783,15 @@
       addToFlowBtn.className = 'section-list-assign-btn'
       addToFlowBtn.textContent = 'Flow에 추가'
       addToFlowBtn.addEventListener('click', () => {
-        execute({ type: 'IMPORT_SONG_AS_SECTION', payload: { song } })
-          .then(() => {
+        runDraftProtected(async () => {
+          try {
+            await execute({ type: 'IMPORT_SONG_AS_SECTION', payload: { song } })
             showToast(`"${song.title}"을(를) 새 Section으로 Flow에 추가했습니다.`)
-          })
-          .catch(err => {
+          } catch (err) {
             console.error('[Flow에 추가 실패]', err)
             showToast('Flow에 추가하는 데 실패했습니다 — 콘솔을 확인해주세요.')
-          })
+          }
+        })
       })
 
       const editBtn = document.createElement('button')
@@ -1760,14 +1932,15 @@
         const page = kind === 'image'
           ? createImagePage({ mediaId: media.id, label: media.fileName })
           : createVideoPage({ mediaId: media.id, label: media.fileName })
-        execute({ type: 'ADD_PAGE', payload: { page } })
-          .then(() => {
+        runDraftProtected(async () => {
+          try {
+            await execute({ type: 'ADD_PAGE', payload: { page } })
             showToast(`"${media.fileName}"을(를) 새 Page로 Flow에 추가했습니다.`)
-          })
-          .catch(err => {
+          } catch (err) {
             console.error('[Flow에 추가 실패]', err)
             showToast('Flow에 추가하는 데 실패했습니다 — 콘솔을 확인해주세요.')
-          })
+          }
+        })
       })
 
       // "배경으로 적용"(D-032, 2026-07-15) — 선택된 text Page의 배경 미디어로
@@ -1782,8 +1955,19 @@
           showToast('텍스트 Page를 먼저 선택한 뒤 적용하세요.')
           return
         }
-        execute({ type: 'UPDATE_PAGE', payload: { page: { ...page, backgroundMediaId: media.id, backgroundMediaType: kind } } })
-        showToast(`"${media.fileName}"을(를) 선택한 Page 배경으로 적용했습니다.`)
+        const pageId = page.id
+        runDraftProtected(async () => {
+          const latestPage = getState().presentation.pages.find(item => item.id === pageId)
+          if (!latestPage || latestPage.type !== 'text') {
+            showToast('선택했던 텍스트 Page를 찾을 수 없습니다.')
+            return
+          }
+          await execute({
+            type: 'UPDATE_PAGE',
+            payload: { page: { ...latestPage, backgroundMediaId: media.id, backgroundMediaType: kind } },
+          })
+          showToast(`"${media.fileName}"을(를) 선택한 Page 배경으로 적용했습니다.`)
+        })
       })
 
       const deleteBtn = document.createElement('button')
@@ -1999,12 +2183,15 @@
       moveUpBtn.title = '위로 이동'
       moveUpBtn.disabled = !canMoveUp
       moveUpBtn.addEventListener('click', () => {
-        execute({ type: 'MOVE_SECTION_GROUP', payload: { sectionId: id, direction: 'up' } })
-          .then(() => renderSectionList())
-          .catch(err => {
+        runDraftProtected(async () => {
+          try {
+            await execute({ type: 'MOVE_SECTION_GROUP', payload: { sectionId: id, direction: 'up' } })
+            renderSectionList()
+          } catch (err) {
             console.error('[Section 순서 이동 실패]', err)
             showToast('Section 순서 이동에 실패했습니다 — 콘솔을 확인해주세요.')
-          })
+          }
+        })
       })
 
       const moveDownBtn = document.createElement('button')
@@ -2013,12 +2200,15 @@
       moveDownBtn.title = '아래로 이동'
       moveDownBtn.disabled = !canMoveDown
       moveDownBtn.addEventListener('click', () => {
-        execute({ type: 'MOVE_SECTION_GROUP', payload: { sectionId: id, direction: 'down' } })
-          .then(() => renderSectionList())
-          .catch(err => {
+        runDraftProtected(async () => {
+          try {
+            await execute({ type: 'MOVE_SECTION_GROUP', payload: { sectionId: id, direction: 'down' } })
+            renderSectionList()
+          } catch (err) {
             console.error('[Section 순서 이동 실패]', err)
             showToast('Section 순서 이동에 실패했습니다 — 콘솔을 확인해주세요.')
-          })
+          }
+        })
       })
 
       actions.appendChild(moveUpBtn)
@@ -2033,15 +2223,16 @@
       assignBtn.textContent = alreadyHere ? '현재 위치' : '여기로 이동'
       assignBtn.disabled = !selectedPage || alreadyHere
       assignBtn.addEventListener('click', () => {
-        execute({ type: 'MOVE_PAGE_TO_SECTION', payload: { pageId: selectedPage.id, sectionId: id } })
-          .then(() => {
+        runDraftProtected(async () => {
+          try {
+            await execute({ type: 'MOVE_PAGE_TO_SECTION', payload: { pageId: selectedPage.id, sectionId: id } })
             showToast(`선택한 Page를 "${section.title}" Section으로 옮겼습니다.`)
             renderSectionList()
-          })
-          .catch(err => {
+          } catch (err) {
             console.error('[Page 배정 실패]', err)
             showToast('Page 배정에 실패했습니다 — 콘솔을 확인해주세요.')
-          })
+          }
+        })
       })
 
       // "다시 가져오기"(2026-07-09, D-021 규칙 3/4) — Song에서 만들어진
@@ -2059,15 +2250,16 @@
             showToast('원본 Song을 Library에서 찾을 수 없습니다(삭제되었을 수 있습니다).')
             return
           }
-          execute({ type: 'REIMPORT_SONG_SECTION', payload: { sectionId: id, song } })
-            .then(() => {
+          runDraftProtected(async () => {
+            try {
+              await execute({ type: 'REIMPORT_SONG_SECTION', payload: { sectionId: id, song } })
               showToast(`"${section.title}" Section을 "${song.title}"의 최신 내용으로 다시 가져왔습니다.`)
               renderSectionList()
-            })
-            .catch(err => {
+            } catch (err) {
               console.error('[다시 가져오기 실패]', err)
               showToast('다시 가져오기에 실패했습니다 — 콘솔을 확인해주세요.')
-            })
+            }
+          })
         })
       }
 
@@ -2079,19 +2271,20 @@
       deleteBtn.addEventListener('click', () => {
         if (pendingDeleteSectionId === id) {
           pendingDeleteSectionId = null
-          execute({ type: 'REMOVE_SECTION', payload: { sectionId: id } })
-            .then(() => {
+          runDraftProtected(async () => {
+            try {
+              await execute({ type: 'REMOVE_SECTION', payload: { sectionId: id } })
               showToast(
                 pageCount > 0
                   ? `"${section.title}" Section을 삭제했습니다. 소속돼 있던 Page ${pageCount}개는 미분류로 되돌아갑니다.`
                   : `"${section.title}" Section을 삭제했습니다.`
               )
               renderSectionList()
-            })
-            .catch(err => {
+            } catch (err) {
               console.error('[Section 삭제 실패]', err)
               showToast('Section 삭제에 실패했습니다 — 콘솔을 확인해주세요.')
-            })
+            }
+          })
         } else {
           // 다른 행에 남아있던 확인 대기 상태는 취소하고 이 행만 확인 대기로 전환
           pendingDeleteSectionId = id
@@ -2180,63 +2373,93 @@
   const mediaInput = document.getElementById('media-file-input')
 
   document.getElementById('add-media-btn').addEventListener('click', () => {
-    mediaInput.click()
+    runDraftProtected(() => mediaInput.click())
   })
 
   mediaInput.addEventListener('change', async () => {
     const files = Array.from(mediaInput.files ?? [])
     if (files.length === 0) return
 
-    for (const file of files) {
-      const mediaId = generateId()
-      await putMedia(mediaId, file)
+    await runDraftProtected(async () => {
+      for (const file of files) {
+        const mediaId = generateId()
+        await putMedia(mediaId, file)
 
-      let page
-      if (file.type.startsWith('image/')) {
-        page = createImagePage({ mediaId, label: file.name })
-      } else if (file.type.startsWith('video/')) {
-        page = createVideoPage({ mediaId, label: file.name })
-      } else {
-        // image/video가 아닌 파일은 추가하지 않는다 — accept 속성으로
-        // 대부분 걸러지지만, 운영체제 파일 선택창에서 우회될 수 있으므로
-        // 방어적으로 한 번 더 확인한다.
-        console.warn('[index.html] 지원하지 않는 파일 타입:', file.type, file.name)
-        continue
+        let page
+        if (file.type.startsWith('image/')) {
+          page = createImagePage({ mediaId, label: file.name })
+        } else if (file.type.startsWith('video/')) {
+          page = createVideoPage({ mediaId, label: file.name })
+        } else {
+          // image/video가 아닌 파일은 추가하지 않는다 — accept 속성으로
+          // 대부분 걸러지지만, 운영체제 파일 선택창에서 우회될 수 있으므로
+          // 방어적으로 한 번 더 확인한다.
+          console.warn('[index.html] 지원하지 않는 파일 타입:', file.type, file.name)
+          continue
+        }
+
+        await execute({ type: 'ADD_PAGE', payload: { page } })
       }
-
-      execute({ type: 'ADD_PAGE', payload: { page } })
-    }
+    })
 
     // 같은 파일을 다시 선택해도 change 이벤트가 발생하도록 초기화한다.
     mediaInput.value = ''
   })
 
-  // ── Editor: 저장 (UPDATE_PAGE) ───────────
+  // ── Editor: 저장 (Draft → UPDATE_PAGE 정확히 1회) ───────────
+  async function saveDraft() {
+    if (draftSaveInFlight || isDraftMutationInFlight()) return false
+    const controller = editDraftController
+    if (!controller?.isDirty()) return true
+
+    const latestPage = getState().presentation.pages.find(page => page.id === controller.id) ?? null
+    const assessment = controller.assessRebase(latestPage)
+    if (assessment.status === 'missing') {
+      draftIssueMessage = '선택한 Page가 없어 Draft를 저장할 수 없습니다.'
+      updateDraftUI()
+      showToast(draftIssueMessage)
+      return false
+    }
+    if (assessment.status === 'conflict') {
+      draftIssueMessage = `다른 변경과 충돌했습니다: ${assessment.conflicts.join(', ')}`
+      updateDraftUI()
+      showToast('같은 편집 필드가 다른 경로에서도 바뀌어 저장을 멈췄습니다.')
+      return false
+    }
+
+    const mergedPage = mergeDraftPage(latestPage, controller.getPage(), controller.getBase())
+    controller.lock()
+    draftSaveInFlight = true
+    try {
+      updateDraftUI()
+      await execute({ type: 'UPDATE_PAGE', payload: { page: mergedPage } })
+    } catch (err) {
+      draftIssueMessage = 'Draft 저장에 실패했습니다. 변경은 그대로 유지됩니다.'
+      throw err
+    } finally {
+      controller.unlock()
+      draftSaveInFlight = false
+      updateDraftUI()
+    }
+
+    const committedPage = getState().presentation.pages.find(page => page.id === controller.id) ?? null
+    if (!committedPage) {
+      draftIssueMessage = '저장 직후 Page를 찾을 수 없어 Draft를 유지합니다.'
+      updateDraftUI()
+      showToast(draftIssueMessage)
+      return false
+    }
+
+    controller.commit(committedPage)
+    loadFormValues(controller.getPage())
+    draftIssueMessage = ''
+    previewPanelController?.refresh()
+    updateDraftUI()
+    return true
+  }
+
   document.getElementById('save-btn').addEventListener('click', () => {
-    const page = getSelectedPage()
-    if (!page) return
-
-    const text = document.getElementById('lyrics-input').value
-    const label = document.getElementById('page-label').value
-    const transitionType = transitionEl.value
-    const horizontalAlign = document.getElementById('h-align').value
-    const verticalAlign = document.getElementById('v-align').value
-    const fontSize = Number(document.getElementById('font-size').value)
-    const lineHeight = Number(document.getElementById('line-height').value)
-    const color = document.getElementById('text-color').value
-    const fontWeight = document.getElementById('font-weight').value
-    const textStroke = Number(document.getElementById('text-stroke').value)
-    const textShadow = document.getElementById('text-shadow').checked
-
-    execute({
-      type: 'UPDATE_PAGE',
-      payload: {
-        page: {
-          ...page, text, label, horizontalAlign, verticalAlign, fontSize, lineHeight, color, fontWeight, textStroke, textShadow,
-          transition: { ...page.transition, type: transitionType },
-        },
-      },
-    })
+    saveDraft()
   })
 
   // ── Editor: selectedPageId 변경 감지 → 내용 로드 ─
@@ -2259,6 +2482,103 @@
   const textStrokeInput2 = document.getElementById('text-stroke')
   const textStrokeVal2 = document.getElementById('text-stroke-val')
   const textShadowInput2 = document.getElementById('text-shadow')
+  const draftStatusEl = document.getElementById('draft-status')
+  const draftLiveWarningEl = document.getElementById('draft-live-warning')
+
+  function loadFormValues(page) {
+    const activeTextControl = document.activeElement === lyricsInput || document.activeElement === pageLabelInput
+      ? document.activeElement
+      : null
+    const selection = activeTextControl
+      ? { start: activeTextControl.selectionStart, end: activeTextControl.selectionEnd }
+      : null
+
+    lyricsInput.value = page.text ?? ''
+    pageLabelInput.value = page.label ?? ''
+    transitionEl.value = page.transition?.type ?? 'none'
+    hAlignEl.value = page.horizontalAlign ?? 'center'
+    vAlignEl.value = page.verticalAlign ?? 'bottom'
+    fontWeightEl.value = page.fontWeight ?? 'normal'
+    fontSizeInput2.value = page.fontSize ?? 72
+    fontSizeVal2.textContent = page.fontSize ?? 72
+    lineHeightInput2.value = page.lineHeight ?? 1.3
+    lineHeightVal2.textContent = page.lineHeight ?? 1.3
+    colorInput2.value = page.color ?? '#ffffff'
+    textStrokeInput2.value = page.textStroke ?? 0
+    textStrokeVal2.textContent = page.textStroke ?? 0
+    textShadowInput2.checked = page.textShadow ?? false
+
+    if (activeTextControl && selection) {
+      const valueLength = activeTextControl.value.length
+      activeTextControl.setSelectionRange(
+        Math.min(selection.start ?? valueLength, valueLength),
+        Math.min(selection.end ?? valueLength, valueLength),
+      )
+    }
+  }
+
+  function setDraftBusyUI(isBusy) {
+    if (isBusy && !draftBusyDisabledSnapshot) {
+      draftBusyDisabledSnapshot = new Map(
+        draftBusyControls.map(control => [control, control.disabled]),
+      )
+      draftBusyControls.forEach(control => { control.disabled = true })
+    } else if (!isBusy && draftBusyDisabledSnapshot) {
+      draftBusyDisabledSnapshot.forEach((wasDisabled, control) => {
+        control.disabled = wasDisabled
+      })
+      draftBusyDisabledSnapshot = null
+    }
+
+    draftBusyContainers.forEach(container => {
+      container.inert = isBusy
+      if (isBusy) container.setAttribute('aria-busy', 'true')
+      else container.removeAttribute('aria-busy')
+    })
+  }
+
+  function updateDraftUI() {
+    const state = getState()
+    const { appMode, selectedPageId, livePageId } = state.presenterState
+    const isCurrentDraft = editDraftController?.id === selectedPageId
+    const isDirty = !!isCurrentDraft && editDraftController.isDirty()
+    const isMutationBusy = isDraftMutationInFlight()
+    const isBusy = draftSaveInFlight || isMutationBusy
+
+    setDraftBusyUI(isBusy)
+    draftStatusEl.textContent = draftSaveInFlight
+      ? '저장 중…'
+      : isMutationBusy
+        ? '변경 적용 중…'
+      : draftIssueMessage || (isDirty ? '저장되지 않음' : '')
+    saveBtn.disabled = !isDirty || isBusy
+    draftLiveWarningEl.hidden = !(
+      appMode === 'edit' && isCurrentDraft && selectedPageId === livePageId
+    )
+  }
+
+  function patchEditDraft(changes) {
+    if (draftSaveInFlight || isDraftMutationInFlight()) return false
+    const { appMode, selectedPageId } = getState().presenterState
+    if (appMode !== 'edit' || editDraftController?.id !== selectedPageId) return false
+    editDraftController.patch(changes)
+    draftIssueMessage = ''
+    previewPanelController?.refresh()
+    updateDraftUI()
+    return true
+  }
+
+  function discardCurrentDraft() {
+    const selectedPageId = getState().presenterState.selectedPageId
+    const latestPage = selectedPageId
+      ? getState().presentation.pages.find(page => page.id === selectedPageId) ?? null
+      : null
+    editDraftController = latestPage ? createEditDraft(latestPage) : null
+    draftIssueMessage = ''
+    if (latestPage) loadFormValues(latestPage)
+    previewPanelController?.refresh()
+    updateDraftUI()
+  }
 
   // ── 스타일 프리셋 (D-023/D-024/D-025, 2026-07-06) ──────────
   // "적용"은 값 복사일 뿐이다(D-023) — 사이드바 입력 필드를 채우기만
@@ -2300,6 +2620,7 @@
   })
 
   presetApplyBtn.addEventListener('click', () => {
+    if (draftSaveInFlight || isDraftMutationInFlight()) return
     const preset = getStylePresets().find(p => p.id === presetSelect.value)
     if (!preset) {
       showToast('적용할 프리셋을 먼저 선택하세요.')
@@ -2319,12 +2640,23 @@
     textStrokeInput2.value = preset.textStroke
     textStrokeVal2.textContent = preset.textStroke
     textShadowInput2.checked = preset.textShadow
+    patchEditDraft({
+      horizontalAlign: preset.horizontalAlign,
+      verticalAlign: preset.verticalAlign,
+      fontWeight: preset.fontWeight,
+      fontSize: preset.fontSize,
+      lineHeight: preset.lineHeight,
+      color: preset.color,
+      textStroke: preset.textStroke,
+      textShadow: preset.textShadow,
+    })
     showToast(`"${preset.name}" 스타일을 적용했습니다. ${saveBtn.style.display === 'none' ? '"가사 추가"' : '"저장"'} 버튼을 눌러야 실제로 반영됩니다.`)
   })
 
   presetSaveBtn.addEventListener('click', async () => {
+    if (draftSaveInFlight || isDraftMutationInFlight()) return
     const name = await showTextPrompt({ title: '프리셋 이름', defaultValue: '새 프리셋' })
-    if (name === null) return // 취소
+    if (name === null || draftSaveInFlight || isDraftMutationInFlight()) return // 취소 또는 busy 전환
     const preset = createStylePreset({
       name: name || '새 프리셋',
       horizontalAlign: hAlignEl.value,
@@ -2351,6 +2683,7 @@
   // 애초에 존재하지 않는다. "적용"과 마찬가지로 값 복사 원칙을 그대로
   // 따른다 — 여기서 새 커밋 경로를 만들지 않는다.
   presetUpdateBtn.addEventListener('click', () => {
+    if (draftSaveInFlight || isDraftMutationInFlight()) return
     const existing = getStylePresets().find(p => p.id === presetSelect.value)
     if (!existing) {
       showToast('덮어쓸 프리셋을 먼저 선택하세요.')
@@ -2373,6 +2706,7 @@
   })
 
   presetDeleteBtn.addEventListener('click', () => {
+    if (draftSaveInFlight || isDraftMutationInFlight()) return
     const id = presetSelect.value
     if (!id) {
       showToast('삭제할 프리셋을 먼저 선택하세요.')
@@ -2392,47 +2726,57 @@
 
   // ── 새 Page 버튼 → 추가 모드 복귀 ─────────
   newPageBtn.addEventListener('click', () => {
-    execute({ type: 'CLEAR_SELECTION' })
+    runDraftProtected(() => execute({ type: 'CLEAR_SELECTION' }))
   })
 
   let lastSelectedPageId = null
 
-  // D-017 코드 이행(2026-07-11): Editor 폼 로드는 "선택이 바뀌는 순간"에만
-  // 반응한다(SET_SELECTION). 선택이 유지된 채 Page 내용이 바뀌는 경우
-  // (UPDATE_PAGE 등)에 폼을 다시 로드하지 않는 것은 이행 전부터의 의도된
-  // 동작이다 — lastSelectedPageId 가드가 그 역할이었고, 입력 중인 폼을
-  // 덮어쓰지 않기 위함. 가드는 방어적으로 유지한다.
+  // 선택 변경 때는 새 Draft와 폼을 만들고, 같은 선택의 SET_PAGES에는
+  // committed Page를 Draft에 rebase한다. lastSelectedPageId 가드는 유지해
+  // dirty 입력 중인 폼 자체를 외부 Mutation으로 덮어쓰지 않는다.
   registerSubscriber({
     id: 'EditorForm',
-    interestedMutations: ['SET_SELECTION'],
+    interestedMutations: ['SET_SELECTION', 'SET_PAGES'],
     notify: (_mutations, state) => loadEditorForm(state),
   })
 
   function loadEditorForm(state) {
     const { selectedPageId } = state.presenterState
-    if (selectedPageId === lastSelectedPageId) return
-    lastSelectedPageId = selectedPageId
-
+    const selectionChanged = selectedPageId !== lastSelectedPageId
     const page = selectedPageId
       ? state.presentation.pages.find(p => p.id === selectedPageId) ?? null
       : null
 
+    if (!selectionChanged) {
+      if (!page || draftSaveInFlight) return
+      if (editDraftController?.id !== selectedPageId) {
+        editDraftController = createEditDraft(page)
+        loadFormValues(editDraftController.getPage())
+      } else {
+        const result = editDraftController.rebase(page)
+        if (result.status === 'conflict') {
+          draftIssueMessage = `다른 변경과 충돌했습니다: ${result.conflicts.join(', ')}`
+        } else if (result.status === 'missing') {
+          draftIssueMessage = '선택한 Page가 없어 Draft를 갱신할 수 없습니다.'
+        } else {
+          draftIssueMessage = ''
+          // rebase된 working과 폼을 항상 맞춘다. loadFormValues가 활성 text
+          // control의 selection을 복원하므로 입력 중 caret도 유지된다.
+          loadFormValues(result.page)
+        }
+      }
+      previewPanelController?.refresh()
+      updateDraftUI()
+      return
+    }
+
+    lastSelectedPageId = selectedPageId
+    draftIssueMessage = ''
+
     if (page) {
       // 수정 모드: 선택된 Page 내용 로드
-      lyricsInput.value = page.text ?? ''
-      pageLabelInput.value = page.label ?? ''
-      transitionEl.value = page.transition?.type ?? 'none'
-      hAlignEl.value = page.horizontalAlign ?? 'center'
-      vAlignEl.value = page.verticalAlign ?? 'bottom'
-      fontWeightEl.value = page.fontWeight ?? 'normal'
-      fontSizeInput2.value = page.fontSize ?? 72
-      fontSizeVal2.textContent = page.fontSize ?? 72
-      lineHeightInput2.value = page.lineHeight ?? 1.3
-      lineHeightVal2.textContent = page.lineHeight ?? 1.3
-      colorInput2.value = page.color ?? '#ffffff'
-      textStrokeInput2.value = page.textStroke ?? 0
-      textStrokeVal2.textContent = page.textStroke ?? 0
-      textShadowInput2.checked = page.textShadow ?? false
+      editDraftController = createEditDraft(page)
+      loadFormValues(editDraftController.getPage())
 
       editorModeLabel.textContent = 'Page 수정'
       editorPanel.classList.add('editor-mode-edit')
@@ -2441,6 +2785,7 @@
       importBtn.style.display = 'none'
     } else {
       // 추가 모드: 입력 영역 + 스타일 초기화
+      editDraftController = null
       lyricsInput.value = ''
       pageLabelInput.value = ''
       transitionEl.value = 'none'
@@ -2462,13 +2807,14 @@
       saveBtn.style.display = 'none'
       importBtn.style.display = ''
     }
+
+    previewPanelController?.refresh()
+    updateDraftUI()
   }
 
   // ── 배경 미디어 표시(D-032, 2026-07-15) ───────────────────────
-  // loadEditorForm은 lastSelectedPageId 가드 때문에 "선택이 바뀔 때만" 돌아
-  // 배경 표시 갱신에 부적합하다(같은 Page의 배경이 UPDATE_PAGE로 바뀌어도
-  // 갱신돼야 함). 그래서 별도 subscriber로 SET_SELECTION(선택 변경)과
-  // SET_PAGES(배경 적용/제거 = UPDATE_PAGE) 둘 다에 반응한다.
+  // EditorForm의 SET_PAGES 처리는 Draft rebase가 책임이고, 배경 표시 DOM은
+  // 이 subscriber가 별도로 SET_SELECTION/SET_PAGES에 맞춰 갱신한다.
   const bgMediaRow = document.getElementById('bg-media-row')
   const bgMediaStatus = document.getElementById('bg-media-status')
   const bgMediaRemoveBtn = document.getElementById('bg-media-remove-btn')
@@ -2500,7 +2846,18 @@
   bgMediaRemoveBtn.addEventListener('click', () => {
     const page = getSelectedPage()
     if (!page || page.type !== 'text') return
-    execute({ type: 'UPDATE_PAGE', payload: { page: { ...page, backgroundMediaId: null, backgroundMediaType: null } } })
+    const pageId = page.id
+    runDraftProtected(async () => {
+      const latestPage = getState().presentation.pages.find(item => item.id === pageId)
+      if (!latestPage || latestPage.type !== 'text') {
+        showToast('선택했던 텍스트 Page를 찾을 수 없습니다.')
+        return
+      }
+      await execute({
+        type: 'UPDATE_PAGE',
+        payload: { page: { ...latestPage, backgroundMediaId: null, backgroundMediaType: null } },
+      })
+    })
   })
 
   // ── Editor: 초기화 ───────────────────────
@@ -2532,9 +2889,12 @@
     }
 
     resetClearBtnConfirm()
-    getState().presentation.pages
-      .map(p => p.id)
-      .forEach(id => execute({ type: 'REMOVE_PAGE', payload: { pageId: id } }))
+    runDraftProtected(async () => {
+      const pageIds = getState().presentation.pages.map(page => page.id)
+      for (const pageId of pageIds) {
+        await execute({ type: 'REMOVE_PAGE', payload: { pageId } })
+      }
+    })
   })
 
   // ── 데이터 내보내기/가져오기 (D-030, 2026-07-11) ──────────
@@ -2596,17 +2956,19 @@
       return
     }
     const data = pendingImportData
-    resetImportConfirm()
-    try {
-      applyImportToStorage(data)
-      // 재주입 대신 새로고침 — 가져온 데이터를 정규 부팅 경로(마이그레이션·
-      // sanitize·미디어 캐시 재구성)로 다시 읽는다(D-030). 새로고침되므로
-      // 토스트는 띄우지 않는다.
-      location.reload()
-    } catch (err) {
-      console.error('[Import] 저장소 쓰기 실패:', err)
-      showToast('가져오기에 실패했습니다 — 브라우저 저장 공간을 확인해주세요.')
-    }
+    runDraftProtected(async () => {
+      resetImportConfirm()
+      try {
+        applyImportToStorage(data)
+        // 재주입 대신 새로고침 — 가져온 데이터를 정규 부팅 경로(마이그레이션·
+        // sanitize·미디어 캐시 재구성)로 다시 읽는다(D-030). 새로고침되므로
+        // 토스트는 띄우지 않는다.
+        location.reload()
+      } catch (err) {
+        console.error('[Import] 저장소 쓰기 실패:', err)
+        showToast('가져오기에 실패했습니다 — 브라우저 저장 공간을 확인해주세요.')
+      }
+    })
   })
 
   importFileInput.addEventListener('change', () => {
@@ -2640,20 +3002,87 @@
     reader.readAsText(file)
   })
 
+  lyricsInput.addEventListener('input', () => {
+    patchEditDraft({ text: lyricsInput.value })
+  })
+
+  pageLabelInput.addEventListener('input', () => {
+    patchEditDraft({ label: pageLabelInput.value })
+  })
+
+  transitionEl.addEventListener('change', () => {
+    patchEditDraft({ transition: { type: transitionEl.value } })
+  })
+
+  hAlignEl.addEventListener('change', () => {
+    patchEditDraft({ horizontalAlign: hAlignEl.value })
+  })
+
+  vAlignEl.addEventListener('change', () => {
+    patchEditDraft({ verticalAlign: vAlignEl.value })
+  })
+
+  fontWeightEl.addEventListener('change', () => {
+    patchEditDraft({ fontWeight: fontWeightEl.value })
+  })
+
   // ── 폰트 크기 슬라이더 ───────────────────
   fontSizeInput2.addEventListener('input', () => {
     fontSizeVal2.textContent = fontSizeInput2.value
+    patchEditDraft({ fontSize: Number(fontSizeInput2.value) })
   })
 
   // ── 줄간격 슬라이더 ──────────────────────
   lineHeightInput2.addEventListener('input', () => {
     lineHeightVal2.textContent = lineHeightInput2.value
+    patchEditDraft({ lineHeight: Number(lineHeightInput2.value) })
+  })
+
+  colorInput2.addEventListener('input', () => {
+    patchEditDraft({ color: colorInput2.value })
   })
 
   // ── 외곽선 슬라이더 ──────────────────────
   textStrokeInput2.addEventListener('input', () => {
     textStrokeVal2.textContent = textStrokeInput2.value
+    patchEditDraft({ textStroke: Number(textStrokeInput2.value) })
   })
+
+  textShadowInput2.addEventListener('change', () => {
+    patchEditDraft({ textShadow: textShadowInput2.checked })
+  })
+
+  registerSubscriber({
+    id: 'DraftStatusUI',
+    interestedMutations: ['SET_SELECTION', 'SET_LIVE_PAGE', 'SET_APP_MODE'],
+    notify: () => updateDraftUI(),
+  })
+
+  draftBusyControls = [
+    lyricsInput, pageLabelInput, transitionEl, hAlignEl, vAlignEl, fontWeightEl,
+    fontSizeInput2, lineHeightInput2, colorInput2, textStrokeInput2, textShadowInput2,
+    presetSelect, presetApplyBtn, presetSaveBtn, presetUpdateBtn, presetDeleteBtn,
+    saveBtn, newPageBtn, importBtn, undoBtn, redoBtn, clearBtn, importDataBtn,
+    bgMediaRemoveBtn,
+    document.getElementById('add-media-btn'), document.getElementById('add-section-btn'),
+    ...document.querySelectorAll('.mode-btn'),
+  ]
+  draftBusyContainers = [
+    document.getElementById('cue-list-el'),
+    libraryModal,
+    sectionListModal,
+  ]
+  updateDraftUI()
+
+  window.addEventListener('beforeunload', (e) => {
+    if (!editDraftController?.isDirty()) return
+    e.preventDefault()
+    e.returnValue = ''
+  })
+
+  // D-020: 모든 handler/subscriber/const 선언과 beforeunload 등록이 끝난
+  // 뒤 module script의 마지막에서만 비동기 UI 생성을 시작한다.
+  initUI()
 </script>
 
 </body>

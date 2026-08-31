@@ -9,7 +9,10 @@
 > 다시 설명하지 않는다. 완료된 항목은 체크만 하고 CurrentState.md의
 > 해당 세션 번호(예: 9-11)로 자세한 내용을 넘긴다.
 >
-> 최종 업데이트: 2026-07-24 (output.html 송출 창 자체 캐시 blob URL 누수
+> 최종 업데이트: 2026-08-31 (EditDraft + Draft Preview bounded slice 구현·검증
+> 완료 — 저장 전 Preview/Store/History/Live 분리, dirty navigation 보호,
+> 3-way merge, E2E 확인.)
+> 이전 2026-07-24 (output.html 송출 창 자체 캐시 blob URL 누수
 > 해소 — D-0003 참조 기반 sweep, D-0001 Non-goal 후속. E2E 3건·전체
 > 174/174 통과.)
 > 이전 2026-07-24: main/bus 라우팅 Research 초안 작성 —
@@ -385,6 +388,14 @@ Media Library UI(9-33) 작업 중 Research 문서를 근거로 범위를 좁혔�
   - Dependency: 없음. CSS transition 방식으로 구현(JS 타이머 애니메이션 대신 — 브라우저 네이티브 opacity transition + `setTimeout` 정리만 사용).
   - Risk: 낮음(구현 후 재평가) — Core Philosophy(송출 안정성 우선)상 우려했던 지점은 "연속으로 빠르게 전환할 때 이전 슬라이드가 안 지워지고 쌓이는 것"이었는데, DOM 조회 대신 `currentSlideEl` 변수로 "지금 진짜 보여지는 슬라이드"를 추적해 해결 — Playwright로 빠른 연속 전환(B→C, 이전 전환 완료 전에 다음 전환 트리거)까지 검증. `ui/PreviewPanel.js`는 의도적으로 범위에서 뺐다 — 매 상태 변경(편집 중 키 입력 포함)마다 재렌더링되는 구조라 페이드를 넣으면 편집 중에도 계속 재생돼 오히려 방해가 됨.
   - Completion Criteria: Live Mode에서 실제 fade/cut 전환이 시각적으로 확인됨(충족, 9-35). Playwright 브라우저 E2E 9건(전환 도중 슬라이드 2개 겹침 확인, 완료 후 1개로 정리, `none` 타입은 즉시 교체, 빠른 연속 전환에도 leak 없음)으로 검증.
+
+- [x] **EditDraft + Draft Preview** — 2026-08-31
+  - Priority: P0 · Status: 완료
+  - Reason: 기존 Page 수정 폼이 저장 전 Preview를 갱신하지 않아 입력 결과를 확정 저장해야만 확인할 수 있었음.
+  - Impact: `ui/EditDraft.js`, `ui/PreviewPanel.js`, `ui/CueList.js`, `index.html` 및 회귀 테스트. 저장 전 Draft는 AppStore/History/Persistence/BroadcastOutput과 분리하고, 저장 시 최신 Page에 3-way merge.
+  - Dependency: 기존 UPDATE_PAGE/History/Persistence/Preview 경로 유지.
+  - Risk: 중간 — dirty navigation, CommandBus 경합, Live Page 편집 경계를 mutation lock과 coordinator로 보호.
+  - Completion Criteria: 입력 중 Edit Preview 반영, 저장 전 dirty 표시와 Live 경고, 저장/폐기/취소 선택, 최신 외부 비-Draft 필드 보존, 전체 `node --test` 194/194 및 Playwright E2E 통과(충족).
 
 - [ ] **Auto Advance**
   - Priority: P3(하향 조정, 2026-07-11) · Status: 보류 — **사용자 판단: Risk 대비 Return이 낮아 구현하지 않는 게 낫다(2026-07-11)**

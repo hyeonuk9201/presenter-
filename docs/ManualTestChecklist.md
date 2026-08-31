@@ -170,6 +170,7 @@ Song Flow 추가/재가져오기가 9-30에 얹힘) — 문제가 있었다면 �
 - Section 순서 위/아래 이동, Flow 순서와 모달 표시 순서 일치 (9-24)
 - Section 색상/메모 편집 및 영속 (9-26)
 - 스타일 프리셋 적용/저장/삭제 및 새로고침 후 유지 (9-27)
+- **EditDraft + Draft Preview** (2026-08-31) — 실제 Playwright E2E로 부팅 JS 오류 0건, 입력 중 Preview 즉시 반영, 저장 전 dirty 표시, 저장 후 clean 전환, dirty 선택의 취소/폐기, Live 송출 Page 편집 경고를 확인함.
 
 ---
 

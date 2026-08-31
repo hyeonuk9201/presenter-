@@ -21,6 +21,7 @@ import { dirname, join } from 'node:path'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const html = readFileSync(join(__dirname, 'index.html'), 'utf8')
 const cueListSource = readFileSync(join(__dirname, 'ui', 'CueList.js'), 'utf8')
+const previewPanelSource = readFileSync(join(__dirname, 'ui', 'PreviewPanel.js'), 'utf8')
 
 function extractModuleScript(source) {
   const match = source.match(/<script type="module">([\s\S]*?)<\/script>/)
@@ -37,6 +38,22 @@ function extractClickHandlerBody(script, elementId) {
   )
   const match = marker.exec(script)
   if (!match) throw new Error(`'${elementId}' 클릭 핸들러를 찾을 수 없음`)
+
+  const bodyStart = match.index + match[0].length
+  let depth = 1
+  let i = bodyStart
+  while (depth > 0 && i < script.length) {
+    if (script[i] === '{') depth++
+    else if (script[i] === '}') depth--
+    i++
+  }
+  return script.slice(bodyStart, i - 1)
+}
+
+function extractFunctionBody(script, functionName) {
+  const marker = new RegExp(`(?:async\\s+)?function\\s+${functionName}\\s*\\([^)]*\\)\\s*\\{`)
+  const match = marker.exec(script)
+  if (!match) throw new Error(`${functionName}()을 찾을 수 없음`)
 
   const bodyStart = match.index + match[0].length
   let depth = 1
@@ -132,5 +149,92 @@ describe('confirm() 잔존 제거 회귀 가드 (2026-07-11)', () => {
 
   test('CueList 삭제 버튼이 2단계 확인 패턴(pendingDeletePageId)을 쓴다', () => {
     assert.match(cueListCodeOnly, /pendingDeletePageId/)
+  })
+})
+
+describe('EditDraft slice 2 연결 회귀 가드', () => {
+  const script = extractModuleScript(html)
+  const saveDraftBody = extractFunctionBody(script, 'saveDraft')
+
+  test('CueList 위임 callback과 PreviewPanel Draft getter가 initUI에 연결된다', () => {
+    assert.match(script, /onActivatePage:\s*page\s*=>\s*draftNavigationCoordinator\.request/)
+    assert.match(script, /onRequestDeletePage:\s*page\s*=>\s*draftNavigationCoordinator\.request/)
+    assert.match(script, /onRequestMutation:\s*intent\s*=>\s*draftNavigationCoordinator\.request\(intent\)/)
+    assert.match(cueListSource, /typeof options\.onRequestMutation === 'function'[\s\S]*:\s*intent\s*=>\s*intent\(\)/)
+    assert.match(script, /getDraftPage:\s*\(\)\s*=>\s*editDraftController\?\.getPage\(\)/)
+    assert.match(previewPanelSource, /peekMediaCache\(page\.mediaId\)/)
+  })
+
+  test('saveDraft는 3-way merge 후 UPDATE_PAGE를 한 번만 await하고 그 뒤 clean 처리한다', () => {
+    assert.match(saveDraftBody, /controller\.assessRebase\(latestPage\)/)
+    assert.match(
+      saveDraftBody,
+      /mergeDraftPage\(latestPage, controller\.getPage\(\), controller\.getBase\(\)\)/,
+    )
+    assert.equal((saveDraftBody.match(/type:\s*'UPDATE_PAGE'/g) ?? []).length, 1)
+
+    const executeIndex = saveDraftBody.indexOf("await execute({ type: 'UPDATE_PAGE'")
+    const commitIndex = saveDraftBody.indexOf('controller.commit(committedPage)')
+    assert.notEqual(executeIndex, -1)
+    assert.notEqual(commitIndex, -1)
+    assert.ok(executeIndex < commitIndex, 'Draft clean 처리는 execute Promise 완료 뒤여야 한다')
+  })
+
+  test('저장 및 coordinator mutation 경합은 공통 busy 잠금과 선두 guard로 차단한다', () => {
+    const patchBody = extractFunctionBody(script, 'patchEditDraft')
+    const updateBody = extractFunctionBody(script, 'updateDraftUI')
+    const coordinatorBody = extractFunctionBody(script, 'createDraftNavigationCoordinator')
+    assert.match(saveDraftBody.trimStart(), /^if \(draftSaveInFlight \|\| isDraftMutationInFlight\(\)\) return false/)
+    assert.match(patchBody.trimStart(), /^if \(draftSaveInFlight \|\| isDraftMutationInFlight\(\)\) return false/)
+    assert.match(updateBody, /const isBusy = draftSaveInFlight \|\| isMutationBusy/)
+    assert.match(updateBody, /setDraftBusyUI\(isBusy\)/)
+    assert.match(coordinatorBody, /createDraftMutationLock\(\{[\s\S]*getController:\s*\(\)\s*=>\s*editDraftController/)
+    assert.match(coordinatorBody, /await mutationLock\.run\(intent\)/)
+    assert.match(script, /if \(pendingIntent \|\| isResolving \|\| draftSaveInFlight \|\| mutationLock\.isInFlight\(\)\) return false/)
+    assert.match(saveDraftBody, /controller\.lock\(\)[\s\S]*await execute[\s\S]*controller\.unlock\(\)/)
+    assert.match(script, /draftBusyControls\s*=\s*\[[\s\S]*lyricsInput[\s\S]*presetApplyBtn[\s\S]*saveBtn/)
+    assert.match(script, /draftBusyContainers\s*=\s*\[[\s\S]*cue-list-el[\s\S]*libraryModal[\s\S]*sectionListModal/)
+  })
+
+  test('성공한 rebase는 caret 보존 loadFormValues로 폼과 working을 동기화한다', () => {
+    const loadBody = extractFunctionBody(script, 'loadEditorForm')
+    const formBody = extractFunctionBody(script, 'loadFormValues')
+    assert.match(loadBody, /loadFormValues\(result\.page\)/)
+    assert.match(formBody, /setSelectionRange\(/)
+  })
+
+  test('Page 생명주기 위험 경로는 dirty Draft coordinator를 통과한다', () => {
+    assert.match(script, /runDraftProtected\(async \(\) => \{\s*try \{\s*await execute\(\{ type: 'IMPORT_SONG_AS_SECTION'/)
+    assert.match(script, /runDraftProtected\(async \(\) => \{\s*try \{\s*await execute\(\{ type: 'REIMPORT_SONG_SECTION'/)
+    assert.match(script, /runDraftProtected\(async \(\) => \{\s*resetImportConfirm\(\)\s*try \{\s*applyImportToStorage\(data\)/)
+    assert.match(script, /add-media-btn'\)\.addEventListener\('click',[\s\S]*runDraftProtected/)
+    assert.match(cueListSource, /onRequestMutation\(\(\)\s*=>\s*execute\(\{[\s\S]*type:\s*'MOVE_PAGE_TO_SECTION'/)
+    assert.match(cueListSource, /onRequestMutation\(\(\)\s*=>\s*execute\(\{ type:\s*'MOVE_PAGE'/)
+    assert.match(script, /runDraftProtected\(async \(\) => \{[\s\S]*type:\s*'MOVE_SECTION_GROUP'/)
+    assert.match(script, /runDraftProtected\(async \(\) => \{[\s\S]*type:\s*'MOVE_PAGE_TO_SECTION'/)
+    assert.match(script, /runDraftProtected\(async \(\) => \{[\s\S]*type:\s*'REMOVE_SECTION'/)
+  })
+
+  test('dirty navigation choice와 beforeunload 보호가 존재한다', () => {
+    assert.match(script, /draft-save-continue-btn/)
+    assert.match(script, /draft-discard-continue-btn/)
+    assert.match(script, /draft-cancel-btn/)
+    assert.match(script, /window\.addEventListener\('beforeunload'/)
+    assert.match(script, /editDraftController\?\.isDirty\(\)/)
+  })
+
+  test('편집 가능한 입력의 Ctrl\/Cmd+Z는 앱 History 분기 전에 빠져나간다', () => {
+    const editableGuardIndex = script.indexOf('if ((isUndoCombo || isRedoCombo) && isEditableTarget) return')
+    const preventDefaultIndex = script.indexOf('e.preventDefault()', editableGuardIndex)
+    assert.notEqual(editableGuardIndex, -1)
+    assert.notEqual(preventDefaultIndex, -1)
+    assert.ok(editableGuardIndex < preventDefaultIndex)
+  })
+
+  test('D-020 initUI 호출은 beforeunload 등록 뒤 module script 마지막에 있다', () => {
+    const beforeUnloadIndex = script.indexOf("window.addEventListener('beforeunload'")
+    const initCallIndex = script.lastIndexOf('initUI()')
+    assert.ok(beforeUnloadIndex < initCallIndex)
+    assert.match(script.slice(initCallIndex), /^initUI\(\)\s*$/)
   })
 })

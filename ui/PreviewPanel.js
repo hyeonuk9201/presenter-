@@ -16,11 +16,16 @@
  *   구독이라, 이 파일의 변경은 Output 창 동작에 전혀 영향을 주지 않는다.
  */
 
-import { registerSubscriber, getState } from '../store/AppStore.js'
+import { registerSubscriber, unregisterSubscriber, getState } from '../store/AppStore.js'
 import { createPageView } from '../view/PageView.js'
 import { peek as peekMediaCache } from '../media/MediaRuntimeCache.js'
+import { mergeDraftPage } from './EditDraft.js'
 
-export function createPreviewPanel(containerEl) {
+export function createPreviewPanel(containerEl, options = {}) {
+  const getDraftPage = typeof options.getDraftPage === 'function'
+    ? options.getDraftPage
+    : () => null
+
   // ── 초기 렌더링 ──────────────────────────
   render(getState())
 
@@ -39,6 +44,11 @@ export function createPreviewPanel(containerEl) {
     notify: (_mutations, state) => render(state),
   })
 
+  const controller = {
+    refresh: () => render(getState()),
+    destroy: () => unregisterSubscriber('PreviewPanel'),
+  }
+
   // ── 렌더링 ───────────────────────────────
   function render(state) {
     const { appMode, selectedPageId, livePageId } = state.presenterState
@@ -50,12 +60,19 @@ export function createPreviewPanel(containerEl) {
       return
     }
 
-    const page = state.presentation.pages.find(p => p.id === targetPageId) ?? null
+    const committedPage = state.presentation.pages.find(p => p.id === targetPageId) ?? null
 
-    if (!page) {
+    if (!committedPage) {
       showBlank()
       return
     }
+
+    // Draft는 Edit Mode에서 선택된 Page와 id가 정확히 일치할 때만 합성한다.
+    // Live Mode는 committed Page만 사용해 송출 안정성을 유지한다(D-008/D-009).
+    const draftPage = appMode === 'edit' ? getDraftPage() : null
+    const page = draftPage?.id === selectedPageId
+      ? mergeDraftPage(committedPage, draftPage)
+      : committedPage
 
     // Step6(2026-06-27): MediaRuntimeCache에서 동기 조회. command/
     // CommandBus.js의 preloadMedia()가 ADD_PAGE/UPDATE_PAGE/INSERT_PAGE_AT
@@ -82,4 +99,6 @@ export function createPreviewPanel(containerEl) {
     blank.textContent = '송출 대기 중'
     containerEl.appendChild(blank)
   }
+
+  return controller
 }
