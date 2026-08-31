@@ -395,7 +395,7 @@ Media Library UI(9-33) 작업 중 Research 문서를 근거로 범위를 좁혔�
   - Impact: `ui/EditDraft.js`, `ui/PreviewPanel.js`, `ui/CueList.js`, `index.html` 및 회귀 테스트. 저장 전 Draft는 AppStore/History/Persistence/BroadcastOutput과 분리하고, 저장 시 최신 Page에 3-way merge.
   - Dependency: 기존 UPDATE_PAGE/History/Persistence/Preview 경로 유지.
   - Risk: 중간 — dirty navigation, CommandBus 경합, Live Page 편집 경계를 mutation lock과 coordinator로 보호.
-  - Completion Criteria: 입력 중 Edit Preview 반영, 저장 전 dirty 표시와 Live 경고, 저장/폐기/취소 선택, 최신 외부 비-Draft 필드 보존, 전체 `node --test` 194/194 및 Playwright E2E 통과(충족).
+  - Completion Criteria: 입력 중 Edit Preview 반영, 저장 전 dirty 표시와 Live 경고, 저장/폐기/취소 선택, 최신 외부 비-Draft 필드 보존, 전체 `node --test` 195/195 및 Playwright E2E 통과(충족).
 
 - [ ] **Auto Advance**
   - Priority: P3(하향 조정, 2026-07-11) · Status: 보류 — **사용자 판단: Risk 대비 Return이 낮아 구현하지 않는 게 낫다(2026-07-11)**

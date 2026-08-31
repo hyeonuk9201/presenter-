@@ -1977,9 +1977,11 @@
       deleteBtn.addEventListener('click', async () => {
         if (pendingDeleteMediaId === media.id) {
           pendingDeleteMediaId = null
-          await removeMedia(media.id)
-          showToast(`"${media.fileName}"을(를) 라이브러리에서 삭제했습니다.`)
-          renderMediaList(kind)
+          await runDraftProtected(async () => {
+            await removeMedia(media.id)
+            showToast(`"${media.fileName}"을(를) 라이브러리에서 삭제했습니다.`)
+            await renderMediaList(kind)
+          })
         } else {
           pendingDeleteMediaId = media.id
           renderMediaList(kind)
@@ -2002,19 +2004,21 @@
       const files = Array.from(input.files ?? [])
       if (files.length === 0) return
 
-      for (const file of files) {
-        if (!file.type.startsWith(`${kind}/`)) {
-          // accept 속성으로 대부분 걸러지지만, media-file-input과 동일하게
-          // 방어적으로 한 번 더 확인한다(운영체제 파일 선택창 우회 대비).
-          console.warn('[index.html] Media Library: 지원하지 않는 파일 타입:', file.type, file.name)
-          continue
+      await runDraftProtected(async () => {
+        for (const file of files) {
+          if (!file.type.startsWith(`${kind}/`)) {
+            // accept 속성으로 대부분 걸러지지만, media-file-input과 동일하게
+            // 방어적으로 한 번 더 확인한다(운영체제 파일 선택창 우회 대비).
+            console.warn('[index.html] Media Library: 지원하지 않는 파일 타입:', file.type, file.name)
+            continue
+          }
+          const mediaId = generateId()
+          await putMedia(mediaId, file)
         }
-        const mediaId = generateId()
-        await putMedia(mediaId, file)
-      }
 
-      input.value = '' // 같은 파일을 다시 선택해도 change 이벤트가 발생하도록 초기화
-      renderMediaList(kind)
+        input.value = '' // 같은 파일을 다시 선택해도 change 이벤트가 발생하도록 초기화
+        await renderMediaList(kind)
+      })
     })
   }
 

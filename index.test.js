@@ -210,9 +210,15 @@ describe('EditDraft slice 2 연결 회귀 가드', () => {
     assert.match(script, /add-media-btn'\)\.addEventListener\('click',[\s\S]*runDraftProtected/)
     assert.match(cueListSource, /onRequestMutation\(\(\)\s*=>\s*execute\(\{[\s\S]*type:\s*'MOVE_PAGE_TO_SECTION'/)
     assert.match(cueListSource, /onRequestMutation\(\(\)\s*=>\s*execute\(\{ type:\s*'MOVE_PAGE'/)
-    assert.match(script, /runDraftProtected\(async \(\) => \{[\s\S]*type:\s*'MOVE_SECTION_GROUP'/)
-    assert.match(script, /runDraftProtected\(async \(\) => \{[\s\S]*type:\s*'MOVE_PAGE_TO_SECTION'/)
-    assert.match(script, /runDraftProtected\(async \(\) => \{[\s\S]*type:\s*'REMOVE_SECTION'/)
+    assert.match(script, /runDraftProtected\(async \(\) => \{[\s\S]*type: 'MOVE_SECTION_GROUP'/)
+    assert.match(script, /runDraftProtected\(async \(\) => \{[\s\S]*type: 'MOVE_PAGE_TO_SECTION'/)
+    assert.match(script, /runDraftProtected\(async \(\) => \{[\s\S]*type: 'REMOVE_SECTION'/)
+  })
+
+  test('Library 미디어 저장/삭제 side effect도 coordinator 뒤에서 실행한다', () => {
+    const wireBody = extractFunctionBody(script, 'wireMediaAddButton')
+    assert.match(wireBody, /await runDraftProtected\(async \(\) => \{[\s\S]*await putMedia\(/)
+    assert.match(script, /await runDraftProtected\(async \(\) => \{[\s\S]*await removeMedia\(/)
   })
 
   test('dirty navigation choice와 beforeunload 보호가 존재한다', () => {
