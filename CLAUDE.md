@@ -22,7 +22,7 @@
 
 ## Git (함정 주의)
 - git 명령은 전부 `wsl.exe` 경유로 실행한다. Windows git은 dubious ownership으로 실패하고 상태를 오표시한다.
-  예: `wsl.exe -e bash -c "cd /home/hyeonuk/projects/presenter- && git status"`
+  예: `wsl.exe -e bash -c "cd /home/hyeon/projects/presenter- && git status"`
 - 커밋 직전 `git config user.email`이 `hyeonuk92@gmail.com`인지 확인한다. 다르면(특히 과거 오타 `hyoenuk92@`가 되살아나는 사례 있음) `git config user.email 'hyeonuk92@gmail.com'`으로 교정한 뒤 커밋한다.
 - identity: hyeonuk9201 <hyeonuk92@gmail.com>
 - 커밋 형식: `feat|fix|docs|refactor|test|chore: 간결한 설명` — prefix 생략 금지, 메시지 선행 공백 금지, 본문에 변경 이유를 한국어로 적는다.

@@ -16,7 +16,7 @@ a code commit without the matching doc updates is an UNFINISHED task
 ## Step 1 — Inspect the working tree (never skip)
 
 ```
-wsl.exe -e bash -c "cd /home/hyeonuk/projects/presenter- && git status --short"
+wsl.exe -e bash -c "cd /home/hyeon/projects/presenter- && git status --short"
 ```
 
 Compare the list against the files you intentionally changed.
@@ -49,14 +49,14 @@ unknown changes into your commit (6cf1730 is the counterexample).
 ## Step 4 — Verify git identity (every time)
 
 ```
-wsl.exe -e bash -c "cd /home/hyeonuk/projects/presenter- && git config user.email"
+wsl.exe -e bash -c "cd /home/hyeon/projects/presenter- && git config user.email"
 ```
 
 Must print `hyeonuk92@gmail.com`. If it prints anything else
 (the typo `hyoenuk92@` has resurfaced before), fix it first:
 
 ```
-wsl.exe -e bash -c "cd /home/hyeonuk/projects/presenter- && git config user.email 'hyeonuk92@gmail.com'"
+wsl.exe -e bash -c "cd /home/hyeon/projects/presenter- && git config user.email 'hyeonuk92@gmail.com'"
 ```
 
 ## Step 5 — Commit and push (via wsl.exe only)
@@ -70,13 +70,13 @@ wsl.exe -e bash -c "cd /home/hyeonuk/projects/presenter- && git config user.emai
   then delete the file.
 
 ```
-wsl.exe -e bash -c "cd /home/hyeonuk/projects/presenter- && git add <files> && git commit -F .commit-msg-tmp.txt && rm .commit-msg-tmp.txt && git push"
+wsl.exe -e bash -c "cd /home/hyeon/projects/presenter- && git add <files> && git commit -F .commit-msg-tmp.txt && rm .commit-msg-tmp.txt && git push"
 ```
 
 ## Step 6 — Confirm and report
 
 ```
-wsl.exe -e bash -c "cd /home/hyeonuk/projects/presenter- && git status -sb | head -1 && git log origin/main -1 --oneline"
+wsl.exe -e bash -c "cd /home/hyeon/projects/presenter- && git status -sb | head -1 && git log origin/main -1 --oneline"
 ```
 
 Confirm the push landed (no ahead/behind marker) and report to the
